@@ -1,5 +1,5 @@
 // 世界爭霸 service worker: opens with no internet; page fetched fresh when online, voice clips cached once.
-const CACHE = 'world-conquest-e0c9e860';
+const CACHE = 'world-conquest-7ca2bcdb';
 const CORE = ['./', './index.html', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(CORE)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith('world-conquest-') && k !== CACHE && k !== 'world-conquest-voice').map(k => caches.delete(k)))).then(() => self.clients.claim())); });
