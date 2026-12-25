@@ -762,6 +762,215 @@ if (typeof module !== 'undefined') module.exports = WC;
 
 </script>
 <script>
+// Game record sender, shared by the iPad games (same file in every game; do not edit per game).
+// It hands one finished game to the score Sheet. It never blocks or breaks play: every call is safe to make,
+// everything is wrapped, and nothing is awaited by the game. With no address set, it does nothing and shows nothing.
+//   GameLog.begin(game)      -> {id, t0}  keep this inside the saved game when a new game starts
+//   GameLog.record(...)      used by each game's own gameRecord() function to put a record together
+//   GameLog.talk(el, record, label)  draws the discussion list (turning point, best and costly moves, questions)
+//   GameLog.finish(record)   send (or, if the same game ended differently after an undo, correct) a finished game
+//   GameLog.drop(id)         "don't count this game": forget it here, and take it off the Sheet if already sent
+//   GameLog.toggle(el)       puts the on/off tick box in the setup screen
+//   GameLog.panel(el, id)    puts the status line and the "don't count" button in the results screen
+(function (root) {
+  'use strict';
+  // The address the Sheet's script gives after it is connected. It is public by nature, so it is not a secret:
+  // records from a device its owner has not ticked in the Sheet are held apart and never counted.
+  var URL_ = 'https://script.google.com/macros/s/AKfycbwB7atkeyUkrARbJBoNfRWgNO1QpB0NgLHnZbNuP7ItOFoa4LoygxkRvmRXvjwOzXYc/exec';
+  // Only the published games send. A trial page or a test on a computer shows nothing and sends nothing.
+  var LIVE = !!root.location && /(^|\.)github\.io$/.test(root.location.hostname || '');
+  var Q = 'gamelog-queue-v1', D = 'gamelog-done-v1', DEV = 'gamelog-device-v1', ON = 'gamelog-on-v1';
+  var MAXQ = 200, MAXDONE = 400, MAXBYTES = 18000, TIMEOUT = 25000, WAITS = [15, 60, 300, 1800];
+  var busy = false, fails = 0, timer = null, panels = [], cfg = { url: LIVE ? URL_ : '' };
+
+  function safe(f) { return function () { try { return f.apply(null, arguments); } catch (e) { try { console.warn('gamelog', e); } catch (x) {} } }; }
+  function get(k, d) { try { var v = JSON.parse(root.localStorage.getItem(k)); return v == null ? d : v; } catch (e) { return d; } }
+  function put(k, v) { try { root.localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
+  function rnd(n) {
+    var a = new Uint8Array(n), s = '';
+    if (root.crypto && root.crypto.getRandomValues) root.crypto.getRandomValues(a); else for (var i = 0; i < n; i++) a[i] = Math.random() * 256;
+    for (i = 0; i < n; i++) s += (a[i] % 36).toString(36);
+    return s;
+  }
+  function device() { var d = get(DEV, ''); if (!/^[a-z0-9]{24}$/.test(d)) { d = rnd(24); put(DEV, d); } return d; }
+  function kind() {
+    var u = (root.navigator && root.navigator.userAgent) || '', t = (root.navigator && root.navigator.maxTouchPoints) || 0;
+    return /iPhone/.test(u) ? 'iPhone' : /iPad/.test(u) || (/Macintosh/.test(u) && t > 1) ? 'iPad' : /Android/.test(u) ? 'Android' : /Macintosh/.test(u) ? 'Mac' : /Windows/.test(u) ? 'PC' : '其他';
+  }
+  function hash(s) { var h = 5381; for (var i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36); }
+  function ready() { return /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(cfg.url) || (cfg.test && !!cfg.url); }
+  function isOn() { return get(ON, true) !== false; }
+  function queue() { var q = get(Q, []); return Array.isArray(q) ? q : []; }
+  function done() { var d = get(D, {}); return d && typeof d === 'object' && !Array.isArray(d) ? d : {}; }
+  function saveDone(d) {
+    var k = Object.keys(d); if (k.length > MAXDONE) { k.sort(function (a, b) { return (d[a].t || 0) - (d[b].t || 0); }).slice(0, k.length - MAXDONE).forEach(function (x) { delete d[x]; }); }
+    put(D, d);
+  }
+
+  function begin(game) { return { id: String(game || 'game').slice(0, 24) + '-' + Date.now().toString(36) + '-' + rnd(8), t0: Date.now() }; }
+
+  // Names a game fills in by itself ("玩家1", a colour, a seat number) are nobody: send them blank.
+  function person(v) { v = String(v == null ? '' : v).trim(); return !v || /^(玩家|player|電腦|computer|cpu|p)\s*[\d一二三四五六七八九十]*$/i.test(v) || /^\d+\s*號?$/.test(v) || /^(紅|藍|綠|黃|紫|白|橙|黑|red|blue|green|yellow|purple|white|orange|black)色?$/i.test(v) ? '' : v.slice(0, 20); }
+  function record(game, gl, o) {
+    gl = gl || {};
+    // at most: 2 turning points, one best and one costly move a person, 3 questions
+    var left = { turn: 2, best: 8, cost: 8, ask: 3 }, talk = (o.talk || []).filter(function (x) { return x && x.t && left[x.k]-- > 0; });
+    if (talk.length > 18) { var keep = talk.filter(function (x) { return x.k === 'turn' || x.k === 'ask'; }), mv = talk.filter(function (x) { return x.k === 'best' || x.k === 'cost'; }).slice(0, 13); talk = keep.filter(function (x) { return x.k === 'turn'; }).concat(mv, keep.filter(function (x) { return x.k === 'ask'; })); }
+    return { gid: gl.id || '', game: game, t0: gl.t0 || 0, win: o.win, opt: String(o.opt || '').trim(), part: o.part ? 1 : 0, g: o.g || {},
+      players: o.players.map(function (p) { return { name: p.kind === 'human' ? person(p.name) : '', kind: p.kind, place: p.place, role: p.role, m: p.m || {} }; }),
+      talk: talk.map(function (x) { var y = { k: x.k, t: String(x.t).slice(0, 160) }; if (x.g) { y.g = 1; y.w = String(x.w || '').slice(0, 100); } return y; }) };
+  }
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  // The discussion list for the results screen. Works with no internet and with recording off. label(i) gives seat i's name as the game shows it.
+  function talk(el, rec, label) {
+    if (!el) return; if (!rec || !rec.talk || !rec.talk.length) { el.innerHTML = ''; return; }
+    var fill = function (t) { return esc(t).replace(/\{(\d+)\}/g, function (m, i) { return '<b>' + esc(label ? label(+i) : (rec.players[i] || {}).name || '玩家' + (+i + 1)) + '</b>'; }); };
+    var H = { turn: '轉捩點', best: '最好嗰步', cost: '最蝕嗰步', ask: '傾下' };
+    el.innerHTML = '<div style="' + CSS + '"><h3 style="margin:6px 0">💬 俾大家傾</h3>' + ['turn', 'best', 'cost', 'ask'].map(function (k) {
+      var L = rec.talk.filter(function (x) { return x.k === k; }); if (!L.length) return '';
+      return '<div style="margin:6px 0"><b>' + H[k] + '</b><ul style="margin:2px 0;padding-left:20px">' + L.map(function (x) { return '<li>' + (x.g ? '（推測）' : '') + fill(x.t) + (x.g && x.w ? '<br><small>原因：' + fill(x.w) + '</small>' : '') + '</li>'; }).join('') + '</ul></div>';
+    }).join('') + '</div>';
+  }
+
+  function finish(rec) {
+    if (!ready() || !rec || !rec.gid || !isOn()) return;
+    var d = done(), old = d[rec.gid];
+    if (old && old.st === 'dropped') return;                    // the players chose not to count this one
+    if (!(rec.players || []).some(function (p) { return p && p.kind === 'human'; })) return; // computers only
+    rec = JSON.parse(JSON.stringify(rec)); rec.v = 1;
+    if (!rec.end) rec.end = old && old.end ? old.end : Date.now();
+    var body = Object.assign({}, rec); delete body.end; delete body.rev;
+    var h = hash(JSON.stringify(body));
+    if (old && old.h === h) return;                             // same game, same result: already queued or sent
+    rec.rev = old ? (old.rev || 1) + 1 : 1; rec.dev = device(); rec.kind = kind();
+    if (JSON.stringify(rec).length > MAXBYTES) return;
+    var q = queue().filter(function (x) { return x.gid !== rec.gid; });
+    q.push(rec); while (q.length > MAXQ) q.shift();
+    if (!put(Q, q)) return;                                     // no storage left: skip rather than disturb the game
+    d[rec.gid] = { h: h, rev: rec.rev, st: 'wait', t: Date.now(), end: rec.end }; saveDone(d);
+    paint(); later(0);
+  }
+
+  function drop(id) {
+    if (!id) return;
+    var d = done(), old = d[id], sent = old && old.st !== 'wait', inQ = queue().filter(function (x) { return x.gid === id; })[0];
+    var q = queue().filter(function (x) { return x.gid !== id; });
+    // it may have reached the Sheet (sent, or a send is under way right now): ask the Sheet to leave it out too
+    if (old && old.st !== 'dropped' && (sent || (inQ && inQ.tried) || old.rev > 1)) q.push({ v: 1, act: 'void', gid: id, dev: device(), rev: (old.rev || 1) + 1 });
+    put(Q, q);
+    d[id] = { st: 'dropped', t: Date.now(), rev: (old && old.rev || 0) + 1 }; saveDone(d);
+    paint(); later(0);
+  }
+
+  function later(sec) { if (timer) root.clearTimeout(timer); timer = root.setTimeout(safe(flush), sec * 1000 + 50); }
+  function settle(item, st, tips) { // take exactly this version off the queue; a newer one made meanwhile stays
+    put(Q, queue().filter(function (x) { return !(x.gid === item.gid && x.rev === item.rev && (x.act || '') === (item.act || '')); }));
+    var d = done(), o = d[item.gid]; if (o && o.st !== 'dropped' && o.rev === item.rev) {
+      o.st = st;
+      if (Array.isArray(tips) && tips.length) { for (var k in d) delete d[k].tips; o.tips = tips.slice(0, 10).map(function (x) { return String(x).slice(0, 200); }); } // only the latest game keeps them on the device
+      saveDone(d);
+    }
+  }
+  function flush() {
+    if (busy || !ready() || !root.fetch) return;
+    var q = queue(); if (!q.length) return;
+    if (root.navigator && root.navigator.onLine === false) return; // the 'online' event starts it again
+    var item = q[0]; if (!item || !item.gid) { q.shift(); put(Q, q); return later(0); }
+    if (!item.tried) { item.tried = 1; put(Q, q); }
+    busy = true;
+    var ctl = root.AbortController ? new root.AbortController() : null, to = root.setTimeout(function () { try { ctl && ctl.abort(); } catch (e) {} }, TIMEOUT);
+    var send = Object.assign({}, item); delete send.tried;
+    var end = function (ok, retry) {
+      root.clearTimeout(to); busy = false;
+      if (ok) { fails = 0; if (queue().length) later(0); }
+      else if (retry) { later(WAITS[Math.min(fails, WAITS.length - 1)]); fails++; }
+      paint();
+    };
+    // text/plain keeps this a simple request, which is what a Google script can answer
+    root.fetch(cfg.url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(send), redirect: 'follow', credentials: 'omit', signal: ctl ? ctl.signal : undefined })
+      .then(function (r) { return r.json(); })
+      .then(safe(function (a) {
+        if (a && a.ok) { settle(item, a.st === 'pending' ? 'pending' : 'sent', a.tips); end(true); }
+        else if (a && a.drop) { settle(item, 'refused'); end(true); }  // the Sheet will never take it: stop trying
+        else end(false, true);
+      }))
+      .catch(function () { end(false, true); });
+  }
+
+  // ---------- small bits of screen ----------
+  var CSS = 'font:inherit;font-size:15px;line-height:1.45;margin:10px 0;text-align:left';
+  function toggle(el) {
+    if (!el || !ready()) return;
+    el.innerHTML = '<label style="' + CSS + ';display:flex;gap:8px;align-items:center"><input type="checkbox" style="width:22px;height:22px"><span>📊 記錄賽果同玩家數據 <small>Record results</small></span></label>';
+    var c = el.querySelector('input'); c.checked = isOn(); c.onchange = safe(function () { put(ON, c.checked); });
+  }
+  var TXT = { wait: '📊 呢局會記錄，等有網絡就自動送出', sent: '📊 呢局已經記錄', pending: '📊 呢局已經送出，等 Sheet 主人喺「裝置」頁剔呢部機', refused: '📊 呢局記錄唔到', dropped: '呢局唔會計入記錄' };
+  function draw(p) {
+    var o = done()[p.id]; if (!o) { p.el.innerHTML = ''; return; }
+    p.el.innerHTML = '<div style="' + CSS + ';display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span>' + (TXT[o.st] || '') + '</span>' + (o.st === 'dropped' || o.st === 'refused' ? '' : '<button type="button" style="font:inherit;font-size:15px;padding:6px 14px">唔好計呢局</button>') + '</div>' +
+      (o.tips && o.st === 'sent' ? '<div style="' + CSS + '"><b>同平時比</b><ul style="margin:2px 0;padding-left:20px">' + o.tips.map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ul></div>' : '');
+    var b = p.el.querySelector('button'); if (b) b.onclick = safe(function (e) { if (e && e.stopPropagation) e.stopPropagation(); drop(p.id); });
+  }
+  function panel(el, id) { if (!el) return; panels = panels.filter(function (p) { return p.el !== el; }); el.innerHTML = ''; if (!ready() || !id) return; panels.push({ el: el, id: id }); draw(panels[panels.length - 1]); }
+  function paint() { panels.forEach(safe(draw)); }
+
+  root.GameLog = {
+    record: record, talk: safe(talk),
+    begin: function (g) { try { return begin(g); } catch (e) { return { id: '', t0: 0 }; } },
+    finish: safe(finish), drop: safe(drop), toggle: safe(toggle), panel: safe(panel), flush: safe(flush),
+    status: function (id) { try { var o = done()[id]; return o ? o.st : ''; } catch (e) { return ''; } },
+    pending: function () { return queue().length; }, ready: ready,
+    _test: function (url) { cfg.url = url; cfg.test = true; }, _busy: function () { return busy; }
+  };
+  if (root.addEventListener) {
+    root.addEventListener('online', safe(function () { fails = 0; later(1); }));
+    root.addEventListener('pageshow', safe(function () { later(3); }));
+    if (root.document) root.document.addEventListener('visibilitychange', safe(function () { if (!root.document.hidden) later(2); }));
+  }
+  later(4);
+})(typeof window !== 'undefined' ? window : globalThis);
+
+// 世界爭霸: turns a finished game into one record. Uses the game's own WC.review.
+function gameRecord(st, gl) {
+  var rv = WC.review(st), D = WC.DATA, T = [], h = st.hist || { snaps: [], fights: [] }, idx = [], seat = {};
+  st.players.forEach(function (p, i) { if (!p.neutral) { seat[i] = idx.length; idx.push(i); } });
+  var S = function (i) { return i in seat ? '{' + seat[i] + '}' : '中立軍'; }, rn = function (r) { return D.regions[r].zh; }, cn = function (c) { return D.conts[c][0]; };
+  var people = idx.filter(function (i) { return !st.players[i].ai; }), whole = !rv.partial && rv.series.length > 1;
+  if (whole) {
+    var lead = rv.facts.filter(function (f) { return f.k === 'lead'; })[0], big = rv.facts.filter(function (f) { return f.k === 'bigTurn'; })[0];
+    if (lead) T.push({ k: 'turn', t: '第 ' + lead.t + ' 回合起 ' + S(lead.p) + ' 地區最多，之後冇再俾人追過' });
+    if (big) T.push({ k: 'turn', t: '第 ' + big.t + ' 回合 ' + S(big.p) + ' 一口氣由 ' + big.from + ' 個地區升到 ' + big.to + ' 個，係全場最大嘅一個回合' });
+    people.forEach(function (i) {
+      var up = null, dn = null, k, a = null;
+      for (k = 0; k + 1 < h.snaps.length; k++) { // a person's own turns: regions gained
+        var d = rv.series[k + 1].own[i] - rv.series[k].own[i];
+        if (h.snaps[k].p === i && d > 0 && (!up || d > up.d)) up = { t: h.snaps[k].t, d: d };
+        if (h.snaps[k].p !== i && d < 0 && (!dn || d < dn.d)) dn = { t: h.snaps[k].t, d: d, by: h.snaps[k].p };
+      }
+      if (up && up.d >= 2) T.push({ k: 'best', p: seat[i], t: '第 ' + up.t + ' 回合，' + S(i) + ' 一個回合多咗 ' + up.d + ' 個地區' });
+      a = rv.calls.filter(function (c) { return c.k === 'longShot' && c.p === i; })[0];
+      if (a) T.push({ k: 'cost', p: seat[i], t: '第 ' + a.t + ' 回合，' + S(i) + ' 由' + rn(a.a) + '（' + a.a0 + ' 隊）攻' + rn(a.d) + '（' + a.d0 + ' 隊），蝕咗 ' + a.lost + ' 隊都攻唔落', g: 1, w: '開打前勝算得大約 ' + Math.round(a.chance * 100) + '%' });
+      else if (dn && dn.d <= -2) T.push({ k: 'cost', p: seat[i], t: '第 ' + dn.t + ' 回合，' + S(i) + ' 俾 ' + S(dn.by) + ' 一個回合攻走咗 ' + -dn.d + ' 個地區' });
+    });
+    var thin = rv.calls.filter(function (c) { return c.k === 'thin' && people.indexOf(c.p) >= 0; })[0], al = rv.calls.filter(function (c) { return c.k === 'almost' && people.indexOf(c.p) >= 0; })[0];
+    if (thin) T.push({ k: 'ask', t: '第 ' + thin.t + ' 回合 ' + S(thin.p) + ' 只留 ' + thin.d0 + ' 隊守' + rn(thin.r) + '，就失咗成個' + cn(thin.c) + '。援軍應該擺喺邊？' });
+    if (al) T.push({ k: 'ask', t: S(al.p) + ' 有 ' + al.n + ' 個回合只差' + rn(al.r) + '就攞晒' + cn(al.c) + '。值唔值得搏一次？' });
+    var out = rv.players.filter(function (p) { return p.elimT && people.indexOf(p.i) >= 0; }).sort(function (a, b) { return a.elimT - b.elimT; })[0];
+    if (out) T.push({ k: 'ask', t: S(out.i) + ' 第 ' + out.elimT + ' 回合出局。之前有冇人可以幫佢頂住，等 ' + S(st.winner) + ' 冇咁快坐大？' });
+    if (!T.some(function (x) { return x.k === 'ask'; })) T.push({ k: 'ask', t: '幾時開始覺得 ' + S(st.winner) + ' 會贏？嗰陣其他人可以點樣阻佢？' });
+  }
+  var place = {}; rv.order.forEach(function (i, k) { place[i] = k + 1; });
+  return GameLog.record('world-conquest', gl, {
+    opt: st.mode === 'target' ? '目標 ' + st.target + ' 個地區' : '征服全世界', part: whole ? 0 : 1, g: { turns: st.turn },
+    players: idx.map(function (i) {
+      var p = rv.players[i], ls = rv.calls.filter(function (c) { return c.k === 'longShot' && c.p === i; }).length;
+      return { name: st.players[i].name, kind: st.players[i].ai || 'human', place: place[i], m: whole ? { peak: p.peak, end: p.end, att: p.attacks, cap: p.caps, lost: p.lost, kill: p.killed, luck: p.luck, trade: p.trades, out: p.elimT || 0, long: ls } : {} };
+    }), talk: T
+  });
+}
+
+</script>
+<script>
 // 世界爭霸 World Conquest: screen, real-world map, touch, voice guide.
 (function () {
   'use strict';
@@ -1411,13 +1620,25 @@ if (typeof module !== 'undefined') module.exports = WC;
     lastHuman = i;
     $('#hGo').onclick = function () { unlockAudio(); hide('handoff'); say(turnGuide(), 'now'); if (WC.mustTrade(st)) openCards(); };
   }
-  function showWin() {
+  // seat k in the record = the k-th player who is not the neutral army
+  function seatLabel(k) { var ps = st.players.filter(function (p) { return !p.neutral; }); return ps[k] ? ps[k].name : ''; }
+  var lastRec = null;
+  function showWin(reopened) {
     var w = st.winner;
     $('#winBoxIn').innerHTML = '<div style="font-size:64px">🏆</div><div class="big" style="color:' + P(w).hex + '">' + pName(w) + '</div>' +
       '<div style="font-size:21px">征服世界！<span class="en">conquers the world!</span></div><div class="lbl" style="color:#7a6446;margin-top:6px">' + st.turn + ' 回合 turns</div>' +
+      '<div id="wTalk"></div><div id="wLog"></div>' +
       '<div style="margin-top:16px" class="row grow"><button class="pri" id="wReview">📊 局後回顧<span class="en">Game review</span></button></div>' +
       '<div style="margin-top:8px" class="row grow"><button id="wView">睇地圖<span class="en">View map</span></button><button id="wNew">新遊戲<span class="en">New game</span></button></div>';
     show('winbox');
+    if (!reopened && !st.gl) st.gl = GameLog.begin('world-conquest'); // a game started on the older version
+    if (!reopened) saveGame();
+    lastRec = null; try { lastRec = gameRecord(st, st.gl); } catch (e) { console.warn(e); }
+    if (lastRec) {
+      if (!reopened || st.gl) GameLog.finish(lastRec);
+      GameLog.talk($('#wTalk'), lastRec, seatLabel);
+      if (st.gl) GameLog.panel($('#wLog'), lastRec.gid);
+    }
     $('#wView').onclick = function () { hide('winbox'); };
     $('#wReview').onclick = function () { hide('winbox'); openReview(); };
     $('#wNew').onclick = function () { hide('winbox'); openSetup(); };
@@ -1427,11 +1648,22 @@ if (typeof module !== 'undefined') module.exports = WC;
   // ---------------- review after the game ----------------
   // Facts are counted from the game record; judgements (判斷) always say why.
   function openReview() {
-    var rv = WC.review(st), C = D.conts, nm = function (i) { return '<b style="color:' + P(i).hex + '">' + pName(i) + '</b>'; };
+    var rv = WC.review(st), C = D.conts, shown = st.phase === 'over' && lastRec && lastRec.talk && lastRec.talk.length;
+    if (shown) { // the same rule as the discussion list: each person's first long shot, the first thin border and near miss by a person
+      var ppl = st.players.map(function (p, i) { return !p.ai && !p.neutral ? i : -1; }).filter(function (i) { return i >= 0; }), seen = {};
+      rv.calls = rv.calls.filter(function (c) {
+        if (ppl.indexOf(c.p) < 0) return true;
+        var key = c.k === 'longShot' ? 'L' + c.p : c.k;
+        if (seen[key]) return true; seen[key] = 1; return false;
+      });
+      rv.facts = rv.facts.filter(function (f) { return f.k !== 'lead' && f.k !== 'bigTurn'; });
+    }
+    var nm = function (i) { return '<b style="color:' + P(i).hex + '">' + pName(i) + '</b>'; };
     var en = function (i) { return esc(P(i).name); };
     var T = function (t) { return '第 ' + t + ' 回合'; }, TE = function (t) { return 'Turn ' + t; };
     var signed = function (x) { var v = Math.round(x); return (v > 0 ? '+' : '') + v; };
     var html = '<h2>📊 ' + (st.phase === 'over' ? '局後回顧' : '目前回顧') + ' <span class="en">' + (st.phase === 'over' ? 'Game review' : 'Review so far') + '</span></h2>';
+    if (shown) html += '<div class="rvnote">轉捩點、每人最好同最蝕嗰步，喺結果頁「💬 俾大家傾」度，下面唔再重複。<span class="en">The turning points and each person\'s best and costliest moves are in 💬 on the results screen, so they are not repeated here.</span></div>';
     if (rv.partial) html += '<div class="rvnote">呢局喺舊版開始，第 ' + rv.from + ' 回合之前冇記錄，數字由嗰度計起。<span class="en">This game began on the older version, so the record starts at turn ' + rv.from + '.</span></div>';
     // 1. results
     html += '<h3>結果 <span class="en">Results</span></h3><table class="rv"><tr><th>名次</th><th>玩家</th><th>最多地區</th><th>進攻／攻落</th><th>損兵／打低</th><th>骰運</th></tr>';
@@ -1612,7 +1844,7 @@ if (typeof module !== 'undefined') module.exports = WC;
       '<h3>點樣贏 <span class="en">How to win</span></h3><div class="opt"><button data-mode="world"' + (s.mode === 'world' ? ' class="on"' : '') + '>征服世界<span class="en">Conquer the world</span></button><button data-mode="target"' + (s.mode === 'target' ? ' class="on"' : '') + '>佔夠目標（短啲）<span class="en">Hold a target (shorter)</span></button></div>' +
       (s.mode === 'target' ? '<div class="row"><button id="tMinus">－</button><b style="font-size:22px">' + s.target + '</b><button id="tPlus">＋</button><span class="lbl" style="color:#7a6446">個地區（共 ' + NR + '）<span class="en">of ' + NR + ' regions</span></span></div>' : '') +
       '<h3>語音 <span class="en">Voice guide</span></h3><div class="opt"><button data-lang="yue"' + (prefs.lang === 'yue' ? ' class="on"' : '') + '>廣東話</button><button data-lang="en"' + (prefs.lang === 'en' ? ' class="on"' : '') + '>English</button></div>' +
-      '<div class="row grow" style="margin-top:14px"><button id="sRules">📖 規則<span class="en">Rules</span></button><button id="sIntro">🔊 聽介紹<span class="en">Intro</span></button><button class="pri" id="sStart">開始 ▶<span class="en">Start</span></button></div>';
+      '<div id="sLog"></div><div class="row grow" style="margin-top:14px"><button id="sRules">📖 規則<span class="en">Rules</span></button><button id="sIntro">🔊 聽介紹<span class="en">Intro</span></button><button class="pri" id="sStart">開始 ▶<span class="en">Start</span></button></div>';
     $('#setupBox').innerHTML = html;
     show('setup');
     var on = function (q, f) { document.querySelectorAll(q).forEach(function (b) { b.onclick = function () { f(b); }; }); };
@@ -1639,13 +1871,15 @@ if (typeof module !== 'undefined') module.exports = WC;
     $('#sRules').onclick = function () { keepNames(); openRules(); };
     $('#sIntro').onclick = function () { keepNames(); unlockAudio(); say('intro', 'now'); };
     if ($('#sResume')) $('#sResume').onclick = function () { unlockAudio(); hide('setup'); st = saved; undoStack = []; afterLoad(); };
-    if ($('#sLast')) $('#sLast').onclick = function () { hide('setup'); st = saved; undoStack = []; render(); showWin(); };
+    if ($('#sLog')) GameLog.toggle($('#sLog'));
+    if ($('#sLast')) $('#sLast').onclick = function () { hide('setup'); st = saved; undoStack = []; render(); showWin(true); };
     $('#sStart').onclick = function () {
       keepNames(); unlockAudio();
       try { localStorage.setItem('wc_setup_v2', JSON.stringify(s)); } catch (e) {}
       var players = [];
       for (var i = 0; i < s.n; i++) { var c = COLS[s.cols[i]]; players.push({ name: s.names[i], color: c[0], hex: c[3], ai: (s.types[i] || 'human') === 'human' ? null : s.types[i] }); }
       st = WC.newGame({ players: players, setup: s.setup, autoPlace: s.autoPlace, mode: s.mode, target: s.target, seed: Math.floor(Math.random() * 2e9) });
+      st.gl = GameLog.begin('world-conquest');
       undoStack = []; sel = tgt = null; lastRoll = null; lastPlaced = null; logLines = []; setupSaid = {}; lastHuman = null; helpSaid = {}; $('#warn').style.display = 'none';
       var errs = WC.check(st); if (errs.length) console.error(errs);
       saveGame(); hide('setup'); fit();
