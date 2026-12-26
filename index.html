@@ -1921,6 +1921,8 @@ function gameRecord(st, gl) {
     };
   }
   function afterLoad(fresh) {
+    // a game saved before names were optional still holds 玩家一…六: show those people by colour instead
+    st.players.forEach(function (p) { if (!p.ai && /^玩家[一二三四五六]$/.test(p.name || '')) p.name = ''; });
     render();
     if (WC.isAI(st) && st.phase !== 'over') {
       if (fresh) say(st.autoPlace ? ['auto_place', 'g_setup_done'] : 'g_setup_done', 'now');
